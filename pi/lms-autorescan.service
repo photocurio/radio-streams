@@ -1,0 +1,16 @@
+# Rescans Lyrion when files in the music folder change.
+# Install steps are in the README ("Rescan Lyrion automatically").
+[Unit]
+Description=Rescan Lyrion when the music folder changes
+After=network-online.target lyrionmusicserver.service
+RequiresMountsFor=/mnt/music
+
+[Service]
+ExecStart=/usr/local/bin/lms-autorescan.sh
+# Runs as a throwaway unprivileged user that can only read the music folder.
+DynamicUser=yes
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

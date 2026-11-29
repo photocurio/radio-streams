@@ -1,8 +1,10 @@
 "use strict"
 
 /**
- * Downloads archived episodes of the radio shows listed in shows.json (any show
- * on a Spinitron station) into the music folder, one file per episode:
+ * Downloads archived episodes of the radio shows listed in shows.json into the
+ * music folder, one file per episode. Shows can come from any Spinitron station
+ * ("spinitron": show page URL) or from WUMB's weekend archives ("wumb": the show
+ * name as that page lists it).
  *
  *   ~/Documents/Music/Radio/Road Songs/
  *     cover.jpg                    show artwork, saved once
@@ -12,8 +14,8 @@
  *     2026-11-03 Road Songs.json   the playlist as data
  *
  * Episodes whose .m4a already exists are skipped. To drop an episode, delete its
- * .m4a and .json. Spinitron only keeps about two weeks of archives, so deleted
- * episodes are not downloaded again.
+ * .m4a and .json. The stations only keep two to three weeks of archives, so
+ * deleted episodes are not downloaded again once they age out.
  *
  * Usage:
  *   node radio-download.js            download any new episodes
@@ -197,8 +199,8 @@ function downloadEpisode ( ffmpeg, ep, dest ) {
 	try {
 		// Each show is one album, and each episode a track titled with its date.
 		const r = spawnSync( ffmpeg, [
-			"-hide_banner", "-loglevel", "error", "-y",
-			"-i", ep.archiveUrl, "-t", String( ep.seconds ),
+			"-hide_banner", "-loglevel", "error", "-y"
+		].concat( ep.audioUrls ? wumbInput( ep.audioUrls, work ) : [ "-i", ep.archiveUrl, "-t", String( ep.seconds ) ], [
 			"-vn", "-c:a", "copy", "-map_metadata", "-1",
 			"-metadata", "title=" + ep.date,
 			"-metadata", "album=" + ep.show,
@@ -209,8 +211,8 @@ function downloadEpisode ( ffmpeg, ep, dest ) {
 			"-metadata", "comment=" + ( ep.dj ? "With " + ep.dj : ep.station ),
 			"-metadata", "lyrics=" + playlistText( ep ),
 			"-movflags", "+faststart", "-f", "mp4", tmp
-		], { stdio: "inherit" } )
-		if ( r.status !== 0 ) throw new Error( "ffmpeg failed for " + ep.archiveUrl )
+		] ), { stdio: "inherit" } )
+		if ( r.status !== 0 ) throw new Error( "ffmpeg failed for " + ( ep.archiveUrl || ep.audioUrls[0] ) )
 		fs.copyFileSync( tmp, dest + ".part" )
 		fs.renameSync( dest + ".part", dest )
 	} finally {
@@ -268,57 +270,216 @@ async function rescan () {
 }
 
 /**
+ * A Spinitron show: its station, and a loader for each archived episode.
  * @param {{name:string, spinitron:string}} show
+ */
+async function spinitronShow ( show ) {
+	const site = new URL( show.spinitron ).origin
+	const html = await fetchText( show.spinitron )
+	const cfg = parsePlayerConfig( html )
+	return {
+		station: cfg.station,
+		/** @param {string} dir */
+		saveCover: function ( dir ) { return saveCoverOnce( html, site, dir ) },
+		episodes: parseEpisodes( html, site ).map( function ( /** @type {any} */ e ) {
+			const local = arkToLocal( e.ark, cfg.timeZone )
+			return {
+				date: local.date,
+				load: async function () {
+					const playlistHtml = await fetchText( e.playlistUrl )
+					const tracks = parseSpins( playlistHtml )
+					const slot = parseTimeslot( playlistHtml )
+					return {
+						station: cfg.station,
+						show: show.name,
+						date: local.date,
+						dj: e.dj,
+						start: slot ? slot.start : "",
+						end: slot ? slot.end : "",
+						seconds: tracks.length ? episodeSeconds( slot, tracks, local.minutes ) : 7200,
+						archiveUrl: cfg.hlsBase + "/" + cfg.station + "-" + e.ark + "/index.m3u8",
+						playlistUrl: e.playlistUrl,
+						tracks
+					}
+				}
+			}
+		} )
+	}
+}
+
+// ---- WUMB ---------------------------------------------------------------
+// WUMB's weekend archive page lists each show as one-hour .aac files, e.g.
+// "Highway 61 Revisited - Nov 28 8am" -> /aircheck/wumb/sat_nov_28_2026/8am.aac.
+// Song lists come from wumb.org's playlist page, which shows one day at a time.
+
+const WUMB_ARCHIVE = "https://toc.wumb.org/cgi-bin/archive/wumbweekendarchives.pl"
+const WUMB_PLAYLISTS = "https://wumb.org/playlist-archives/"
+const MONTHS = [ "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec" ]
+
+/**
+ * "12mid" -> 0, "8am" -> 8, "12noon" -> 12, "9pm" -> 21
+ * @param {string} h
+ */
+function wumbHour ( h ) {
+	if ( h === "12mid" ) return 0
+	if ( h === "12noon" ) return 12
+	const m = h.match( /^(\d{1,2})(am|pm)$/ )
+	if ( !m ) throw new Error( "Unexpected WUMB hour: " + h )
+	return +m[1] % 12 + ( m[2] === "pm" ? 12 : 0 )
+}
+
+/** @param {number} hour */
+function hourToClock ( hour ) {
+	return ( hour % 12 || 12 ) + ":00 " + ( hour < 12 || hour === 24 ? "AM" : "PM" )
+}
+
+/**
+ * Every hour of every show on the weekend archive page, grouped into episodes.
+ * @param {string} html
+ * @returns {Map<string, {show:string, date:string, hours:{hour:number, url:string}[]}>}
+ */
+function parseWumbArchive ( html ) {
+	const site = new URL( WUMB_ARCHIVE ).origin
+	const episodes = new Map()
+	const re = /<p>([^<]+?) - [A-Z][a-z]{2} \d{1,2} \w+<\/p>[\s\S]*?<source src="([^"]+)"/g
+	for ( const m of html.matchAll( re ) ) {
+		const f = m[2].match( /\/[a-z]{3}_([a-z]{3})_(\d{1,2})_(\d{4})\/(\w+)\.aac$/ )
+		if ( !f ) continue
+		const show = decodeEntities( m[1] ).trim()
+		const date = f[3] + "-" + String( MONTHS.indexOf( f[1] ) + 1 ).padStart( 2, "0" ) + "-" + f[2].padStart( 2, "0" )
+		const key = show + "|" + date
+		if ( !episodes.has( key ) ) episodes.set( key, { show, date, hours: [] } )
+		episodes.get( key ).hours.push( { hour: wumbHour( f[4] ), url: site + m[2] } )
+	}
+	episodes.forEach( function ( e ) { e.hours.sort( function ( a, b ) { return a.hour - b.hour } ) } )
+	return episodes
+}
+
+/**
+ * Every song WUMB played on a date (YYYY-MM-DD), oldest first. The playlist page
+ * is a WordPress form, so this loads it, then posts it back with the date set.
+ * @param {string} date
+ */
+async function wumbDayPlaylist ( date ) {
+	const page = await fetchText( WUMB_PLAYLISTS )
+	const form = page.match( /<form id="filter_playlists"[\s\S]*?<\/form>/ )
+	if ( !form ) throw new Error( "Playlist form not found on " + WUMB_PLAYLISTS )
+	const body = new URLSearchParams()
+	let dateField = ""
+	for ( const m of form[0].matchAll( /<input[^>]*type="hidden"[^>]*>/g ) ) {
+		const name = m[0].match( /name="([^"]+)"/ )
+		const value = m[0].match( /value="([^"]*)"/ )
+		if ( !name ) continue
+		body.append( decodeEntities( name[1] ), value ? decodeEntities( value[1] ) : "" )
+		if ( value && /^\d{8}$/.test( value[1] ) ) dateField = decodeEntities( name[1] )
+	}
+	if ( !dateField ) throw new Error( "Date field not found in the WUMB playlist form" )
+	body.set( dateField, date.replace( /-/g, "" ) )
+	body.append( "playlists_search", "Search" )
+	const action = decodeEntities( ( form[0].match( /action="([^"]+)"/ ) || [ "", WUMB_PLAYLISTS ] )[1] )
+	const res = await fetch( action, { method: "POST", body } )
+	if ( !res.ok ) throw new Error( "HTTP " + res.status + " for the WUMB playlist of " + date )
+	const html = await res.text()
+	return html.split( "class=\"playlist_grid_item\"" ).slice( 1 ).map( function ( chunk ) {
+		const time = chunk.match( /playlist_item_date">([^<]+)</ )
+		const artist = chunk.match( /playlist_item_artist">([^<]*)</ )
+		const song = chunk.match( /playlist_item_song[^"]*">([^<]*)</ )
+		if ( !time || !song ) return null
+		const s = decodeEntities( song[1] ).trim().match( /^(.*?)(?: \(from (.*)\))?$/ ) || []
+		return {
+			time: time[1].trim().toUpperCase(),
+			artist: artist ? decodeEntities( artist[1] ).replace( /\s+/g, " " ).trim() : "",
+			title: s[1] || "",
+			album: s[2] || "",
+			label: ""
+		}
+	} ).filter( Boolean ).reverse()
+}
+
+/**
+ * Builds the ffmpeg input that joins a show's hourly files, in order.
+ * @param {string[]} urls @param {string} work
+ */
+function wumbInput ( urls, work ) {
+	const list = path.join( work, "hours.txt" )
+	fs.writeFileSync( list, urls.map( function ( u ) { return "file '" + u + "'" } ).join( "\n" ) + "\n" )
+	return [ "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-i", list ]
+}
+
+/**
+ * A WUMB weekend show: a loader for each episode on the archive page.
+ * @param {{name:string, wumb:string}} show
+ */
+async function wumbShow ( show ) {
+	const archive = parseWumbArchive( await fetchText( WUMB_ARCHIVE ) )
+	const mine = Array.from( archive.values() ).filter( function ( e ) { return e.show === show.wumb } )
+	return {
+		station: "WUMB",
+		saveCover: async function () { /* the archive has no artwork: drop a cover.jpg in the folder */ },
+		episodes: mine.sort( function ( a, b ) { return b.date < a.date ? -1 : 1 } ).map( function ( e ) {
+			const first = e.hours[0].hour
+			const last = e.hours[e.hours.length - 1].hour + 1
+			return {
+				date: e.date,
+				load: async function () {
+					const tracks = ( await wumbDayPlaylist( e.date ) ).filter( function ( t ) {
+						const h = Math.floor( clockToMinutes( t.time ) / 60 )
+						return h >= first && h < last
+					} )
+					return {
+						station: "WUMB",
+						show: show.name,
+						date: e.date,
+						dj: "",
+						start: hourToClock( first ),
+						end: hourToClock( last ),
+						seconds: e.hours.length * 3600,
+						audioUrls: e.hours.map( function ( h ) { return h.url } ),
+						playlistUrl: WUMB_PLAYLISTS,
+						tracks
+					}
+				}
+			}
+		} )
+	}
+}
+
+// ---- Both sources ------------------------------------------------------
+
+/**
+ * @param {{name:string, spinitron?:string, wumb?:string}} show
  * @param {string} ffmpeg
  * @returns {Promise<number>} episodes added
  */
 async function processShow ( show, ffmpeg ) {
-	const site = new URL( show.spinitron ).origin
-	const html = await fetchText( show.spinitron )
-	const cfg = parsePlayerConfig( html )
-	const episodes = parseEpisodes( html, site )
+	const src = show.wumb ? await wumbShow( /** @type {any} */ ( show ) ) : await spinitronShow( /** @type {any} */ ( show ) )
 	const dir = path.join( OUT_ROOT, safeName( show.name ) )
-	console.log( "📻 " + cfg.station + " " + show.name + ": " + episodes.length + " archived episode(s)" )
+	console.log( "📻 " + src.station + " " + show.name + ": " + src.episodes.length + " archived episode(s)" )
 
 	if ( !DRY_RUN ) {
 		fs.mkdirSync( dir, { recursive: true } )
-		await saveCoverOnce( html, site, dir )
+		await src.saveCover( dir )
 	}
 
 	let added = 0
-	for ( const e of episodes ) {
-		const local = arkToLocal( e.ark, cfg.timeZone )
-		const base = path.join( dir, local.date + " " + safeName( show.name ) )
+	for ( const e of src.episodes ) {
+		const base = path.join( dir, e.date + " " + safeName( show.name ) )
 		if ( fs.existsSync( base + ".m4a" ) ) {
-			console.log( "   ✔︎ " + local.date + " already saved" )
+			console.log( "   ✔︎ " + e.date + " already saved" )
 			continue
 		}
 
-		const playlistHtml = await fetchText( e.playlistUrl )
-		const tracks = parseSpins( playlistHtml )
-		const slot = parseTimeslot( playlistHtml )
-		const ep = {
-			station: cfg.station,
-			show: show.name,
-			date: local.date,
-			dj: e.dj,
-			start: slot ? slot.start : "",
-			end: slot ? slot.end : "",
-			seconds: tracks.length ? episodeSeconds( slot, tracks, local.minutes ) : 7200,
-			archiveUrl: cfg.hlsBase + "/" + cfg.station + "-" + e.ark + "/index.m3u8",
-			playlistUrl: e.playlistUrl,
-			tracks
-		}
-
+		/** @type {any} */
+		const ep = await e.load()
 		if ( DRY_RUN ) {
-			console.log( "   ⬇︎ " + local.date + ": " + tracks.length + " songs, " + ep.seconds / 60 + " min" + ( ep.dj ? ", " + ep.dj : "" ) )
+			console.log( "   ⬇︎ " + e.date + ": " + ep.tracks.length + " songs, " + ep.seconds / 60 + " min" + ( ep.dj ? ", " + ep.dj : "" ) )
 			continue
 		}
 
-		console.log( "   ⬇️  Downloading " + local.date + " …" )
+		console.log( "   ⬇️  Downloading " + e.date + " …" )
 		downloadEpisode( ffmpeg, ep, base + ".m4a" )
 		fs.writeFileSync( base + ".json", JSON.stringify( ep, null, "\t" ) + "\n", "utf8" )
-		console.log( "   ✅ " + path.basename( base ) + ".m4a + .json (" + tracks.length + " songs)" )
+		console.log( "   ✅ " + path.basename( base ) + ".m4a + .json (" + ep.tracks.length + " songs)" )
 		added++
 	}
 	if ( !DRY_RUN ) writePlaylist( dir, show.name )
@@ -327,7 +488,7 @@ async function processShow ( show, ffmpeg ) {
 
 async function main () {
 	try {
-		/** @type {{name:string, spinitron:string}[]} */
+		/** @type {{name:string, spinitron?:string, wumb?:string}[]} */
 		const shows = JSON.parse( fs.readFileSync( SHOWS_FILE, "utf8" ) )
 		const ffmpeg = DRY_RUN ? "" : findFfmpeg()
 
