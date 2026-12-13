@@ -189,18 +189,34 @@ function findFfmpeg () {
 }
 
 /**
+ * Length of an audio file in seconds, read from ffmpeg's report.
+ * @param {string} ffmpeg @param {string} file
+ */
+function audioSeconds ( ffmpeg, file ) {
+	const r = spawnSync( ffmpeg, [ "-hide_banner", "-i", file ], { encoding: "utf8" } )
+	const m = ( r.stderr || "" ).match( /Duration: (\d+):(\d\d):(\d\d(?:\.\d+)?)/ )
+	return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0
+}
+
+/**
  * Downloads the episode into a temporary file, then moves it into place, so a
- * failed run never leaves a partial episode in the music folder.
+ * failed run never leaves a partial episode in the music folder. A download
+ * that ends early (a dropped connection can look like the end of the audio to
+ * ffmpeg) is rejected, so the next run tries again.
  * @param {string} ffmpeg @param {any} ep @param {string} dest
  */
-function downloadEpisode ( ffmpeg, ep, dest ) {
+async function downloadEpisode ( ffmpeg, ep, dest ) {
 	const work = fs.mkdtempSync( path.join( os.tmpdir(), "radio-" ) )
 	const tmp = path.join( work, "episode.m4a" )
 	try {
+		// The archive address comes from Spinitron's page, so ffmpeg may only
+		// fetch it over HTTPS (no local files or other protocols).
+		const input = ep.audioUrls ? await wumbInput( ep.audioUrls, work )
+			: [ "-protocol_whitelist", "https,tls,tcp,crypto", "-i", ep.archiveUrl, "-t", String( ep.seconds ) ]
 		// Each show is one album, and each episode a track titled with its date.
 		const r = spawnSync( ffmpeg, [
 			"-hide_banner", "-loglevel", "error", "-y"
-		].concat( ep.audioUrls ? wumbInput( ep.audioUrls, work ) : [ "-i", ep.archiveUrl, "-t", String( ep.seconds ) ], [
+		].concat( input, [
 			"-vn", "-c:a", "copy", "-map_metadata", "-1",
 			"-metadata", "title=" + ep.date,
 			"-metadata", "album=" + ep.show,
@@ -213,6 +229,10 @@ function downloadEpisode ( ffmpeg, ep, dest ) {
 			"-movflags", "+faststart", "-f", "mp4", tmp
 		] ), { stdio: "inherit" } )
 		if ( r.status !== 0 ) throw new Error( "ffmpeg failed for " + ( ep.archiveUrl || ep.audioUrls[0] ) )
+		const got = audioSeconds( ffmpeg, tmp )
+		if ( got < ep.seconds * 0.97 ) {
+			throw new Error( "download ended early: " + Math.round( got / 60 ) + " of " + Math.round( ep.seconds / 60 ) + " min. Will retry on the next run." )
+		}
 		fs.copyFileSync( tmp, dest + ".part" )
 		fs.renameSync( dest + ".part", dest )
 	} finally {
@@ -376,7 +396,9 @@ async function wumbDayPlaylist ( date ) {
 	if ( !dateField ) throw new Error( "Date field not found in the WUMB playlist form" )
 	body.set( dateField, date.replace( /-/g, "" ) )
 	body.append( "playlists_search", "Search" )
-	const action = decodeEntities( ( form[0].match( /action="([^"]+)"/ ) || [ "", WUMB_PLAYLISTS ] )[1] )
+	const action = new URL( decodeEntities( ( form[0].match( /action="([^"]+)"/ ) || [ "", WUMB_PLAYLISTS ] )[1] ), WUMB_PLAYLISTS )
+	// Only ever post the form back to wumb.org itself.
+	if ( action.origin !== new URL( WUMB_PLAYLISTS ).origin ) throw new Error( "Unexpected WUMB form address: " + action )
 	const res = await fetch( action, { method: "POST", body } )
 	if ( !res.ok ) throw new Error( "HTTP " + res.status + " for the WUMB playlist of " + date )
 	const html = await res.text()
@@ -397,13 +419,53 @@ async function wumbDayPlaylist ( date ) {
 }
 
 /**
- * Builds the ffmpeg input that joins a show's hourly files, in order.
+ * Downloads one file, resuming where it stopped if the connection drops.
+ * WUMB's server sometimes resets connections partway through an hour.
+ * @param {string} url @param {string} dest
+ */
+async function fetchToFile ( url, dest ) {
+	let total = 0
+	for ( let attempt = 1; attempt <= 6; attempt++ ) {
+		const have = fs.existsSync( dest ) ? fs.statSync( dest ).size : 0
+		if ( total && have >= total ) return
+		try {
+			const res = await fetch( url, { headers: have ? { Range: "bytes=" + have + "-" } : {} } )
+			if ( res.status === 416 && total ) return
+			if ( !res.ok ) throw new Error( "HTTP " + res.status )
+			const resumed = res.status === 206
+			const range = ( res.headers.get( "content-range" ) || "" ).match( /\/(\d+)$/ )
+			total = range ? +range[1] : +( res.headers.get( "content-length" ) || 0 )
+			const out = fs.createWriteStream( dest, { flags: resumed ? "a" : "w" } )
+			try {
+				for await ( const chunk of /** @type {any} */ ( res.body ) ) {
+					if ( !out.write( chunk ) ) await new Promise( function ( r ) { out.once( "drain", r ) } )
+				}
+			} finally {
+				await new Promise( function ( r ) { out.end( r ) } )
+			}
+			if ( !total || fs.statSync( dest ).size >= total ) return
+		} catch ( /** @type {any} */ e ) {
+			console.log( "      ↻ " + path.basename( url ) + ": " + ( e.cause ? e.cause.code || e.cause.message : e.message ) + ", retrying (" + attempt + ")" )
+		}
+		await new Promise( function ( r ) { setTimeout( r, attempt * 5000 ) } )
+	}
+	throw new Error( "could not download " + url )
+}
+
+/**
+ * Downloads a show's hourly files, then builds the ffmpeg input that joins them in order.
  * @param {string[]} urls @param {string} work
  */
-function wumbInput ( urls, work ) {
+async function wumbInput ( urls, work ) {
+	const files = []
+	for ( let i = 0; i < urls.length; i++ ) {
+		const f = path.join( work, "hour" + i + ".aac" )
+		await fetchToFile( urls[i], f )
+		files.push( f )
+	}
 	const list = path.join( work, "hours.txt" )
-	fs.writeFileSync( list, urls.map( function ( u ) { return "file '" + u + "'" } ).join( "\n" ) + "\n" )
-	return [ "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-i", list ]
+	fs.writeFileSync( list, files.map( function ( f ) { return "file '" + f + "'" } ).join( "\n" ) + "\n" )
+	return [ "-f", "concat", "-safe", "0", "-i", list ]
 }
 
 /**
@@ -412,7 +474,10 @@ function wumbInput ( urls, work ) {
  */
 async function wumbShow ( show ) {
 	const archive = parseWumbArchive( await fetchText( WUMB_ARCHIVE ) )
-	const mine = Array.from( archive.values() ).filter( function ( e ) { return e.show === show.wumb } )
+	// Skip today's episodes: a show still on the air has only some of its hours
+	// in the archive so far. It is picked up complete on the next day's run.
+	const today = new Intl.DateTimeFormat( "en-CA", { timeZone: "America/New_York" } ).format( new Date() )
+	const mine = Array.from( archive.values() ).filter( function ( e ) { return e.show === show.wumb && e.date < today } )
 	return {
 		station: "WUMB",
 		saveCover: async function () { /* the archive has no artwork: drop a cover.jpg in the folder */ },
@@ -477,7 +542,7 @@ async function processShow ( show, ffmpeg ) {
 		}
 
 		console.log( "   ⬇️  Downloading " + e.date + " …" )
-		downloadEpisode( ffmpeg, ep, base + ".m4a" )
+		await downloadEpisode( ffmpeg, ep, base + ".m4a" )
 		fs.writeFileSync( base + ".json", JSON.stringify( ep, null, "\t" ) + "\n", "utf8" )
 		console.log( "   ✅ " + path.basename( base ) + ".m4a + .json (" + ep.tracks.length + " songs)" )
 		added++

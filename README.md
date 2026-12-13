@@ -67,7 +67,8 @@ Add it to `shows.json`. Two kinds of show are supported:
   re-encoding. Songs come from WUMB's [playlist archives](https://wumb.org/playlist-archives/),
   matched to the show's hours. Some shows, like Americanarama, have no songs logged. The archive
   has no artwork, so drop your own `cover.jpg` into the show folder. WUMB keeps about three
-  weekends.
+  weekends. Episodes are downloaded the day after they air (Boston time), once all their hours
+  are in the archive.
 
 ### Run it automatically
 
